@@ -1050,7 +1050,10 @@ class CentsysRemoteClient:
                     timeout=timeout,
                 ),
             )
-        except BaseException:
+        except Exception:
+            # Not on cancellation (e.g. an automation restarted by a second
+            # press): the press thread is still using the link and finishes on
+            # its own, so closing the link under it would break that press.
             await self.close_trigger_link()
             raise
         if not ok:

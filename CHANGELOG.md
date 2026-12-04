@@ -8,11 +8,11 @@ Notable changes to the Centsys Gate Remote integration.
 
 Garage-door operators can now be opened and closed from Home Assistant. They
 reject the command channel that gates use, so the integration now sends garage
-presses over the same channel as the app's button. Like the remote, one press
-toggles the door (open → close).
+presses over the same channel as the app's button. Like the remote, each press
+moves the door to its next step: open, stop, close.
 
-A garage keeps its status reporting asleep, so it is recognised from the cloud
-device list as well as from its own telemetry.
+A garage keeps its status reporting asleep, so the integration recognises it
+from the cloud device list and from its own telemetry.
 
 ### Faster presses
 

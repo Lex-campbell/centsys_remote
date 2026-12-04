@@ -190,7 +190,13 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return self._live_status_label(key)
 
     def ingest_overview(
-        self, serial: str, overview: Any, *, live: bool, notify: bool = True
+        self,
+        serial: str,
+        overview: Any,
+        *,
+        live: bool,
+        notify: bool = True,
+        counts_as_read: bool = True,
     ) -> None:
         """Single sink for every telemetry producer (poll, follow, on-demand, listener).
 
@@ -204,13 +210,18 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         ``notify`` is False only for the periodic poll, which runs inside the
         coordinator update cycle that notifies listeners itself; live frames and
         on-demand reads notify.
+
+        ``counts_as_read`` is False for frames a garage pushes on the trigger
+        link: they say nothing about the other operators, so they must not push
+        back the shared telemetry read that also serves the gates.
         """
         if overview is None:
             return
         self._overview[serial] = overview
-        # A real telemetry read counts as one, so the wake cadence doesn't
-        # re-wake the operator right after.
-        self._last_telemetry = time.monotonic()
+        if counts_as_read:
+            # A real telemetry read counts as one, so the wake cadence doesn't
+            # re-wake the operator right after.
+            self._last_telemetry = time.monotonic()
         self._remember_product_code(
             serial, getattr(overview, "reported_product_code", None)
         )
@@ -238,20 +249,30 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _on_garage_frame(self, serial: str, msg: Any) -> None:
         """Ingest a status frame from the garage trigger link (worker thread).
 
-        A ``deviceOverview`` tagged with the operator's product code is decoded
+        A ``deviceOverview`` tagged with a known garage product code is decoded
         in full (battery, beams, status ...) like any telemetry frame. Anything
-        else -- the ``sysTpUrc`` push that starts a move, or an untagged frame --
-        updates only the door status, read from the garage layout.
+        else -- the ``sysTpUrc`` push that starts a move, an untagged frame, or
+        an unrecognised code (which would decode by length, possibly with a
+        gate layout) -- updates only the door status, read from the garage
+        layout.
         """
         from .api import mqtt_remote
 
-        if msg.topic.endswith("/deviceOverview") and mqtt_remote.reported_product_code(
-            msg.properties
-        ) is not None:
-            overview = mqtt_remote.overview_from_message(msg)
-            if overview is not None:
-                self._thread_safe_ingest(serial, overview)
-                return
+        if msg.topic.endswith("/deviceOverview"):
+            code = mqtt_remote.reported_product_code(msg.properties)
+            if enums.gate_or_garage(code) == "garage":
+                overview = mqtt_remote.overview_from_message(msg)
+                if overview is not None:
+                    self.hass.loop.call_soon_threadsafe(
+                        functools.partial(
+                            self.ingest_overview,
+                            serial,
+                            overview,
+                            live=True,
+                            counts_as_read=False,
+                        )
+                    )
+                    return
         label = mqtt_remote.garage_status_from_frame(msg.payload)
         if label is None:
             return
