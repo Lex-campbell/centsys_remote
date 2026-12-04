@@ -30,6 +30,12 @@ LISTENER_CLIENT_SUFFIX = ":ha"
 # identity, which must match the user's number to be authorised.
 READ_CLIENT_SUFFIX = ":ha-r"
 
+# Suffix for the kept-open garage trigger connection (systp), appended to the
+# plain account number (no "mcr:" prefix -- the systp path never used one). A
+# fixed suffix, distinct from every other connection of ours and the app's, so
+# the broker never refuses it as a duplicate.
+TRIGGER_CLIENT_SUFFIX = ":ha-t"
+
 # Trigger packets are built per operator from its macAddress (see api/packets.py).
 
 # Service-level bearer used for the initial SendOtp/ValidateOtp calls, before a

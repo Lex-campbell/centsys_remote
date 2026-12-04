@@ -60,6 +60,17 @@ def async_setup_dynamic_entities(
     entry.async_on_unload(coordinator.async_add_listener(_sync))
 
 
+def _overview_family(overview) -> str | None:
+    """"garage"/"gate" from a telemetry frame, or None if it can't tell."""
+    if overview is None:
+        return None
+    if overview.is_garage:
+        return "garage"
+    if overview.is_gate:
+        return "gate"
+    return None
+
+
 class CentsysEntity(CoordinatorEntity[CentsysCoordinator]):
     """Common base tying an entity to one gate operator (by serial)."""
 
@@ -98,34 +109,37 @@ class CentsysEntity(CoordinatorEntity[CentsysCoordinator]):
         self.coordinator.set_overview(self._serial, overview)
         return overview
 
-    async def _resolve_family(self, mac) -> str | None:
-        """Return "garage", "gate" or None for this operator.
-
-        The family comes from the operator's own telemetry: the product code it
-        reports (authoritative), or the telemetry frame shape as a fallback (see
-        ``DeviceOverview.is_garage``/``.is_gate``). None means we couldn't read
-        the operator, so the caller uses the safe default (never the garage
-        command) and withholds gate-only controls.
-        """
-        overview = await self._read_overview(mac)
-        if overview is not None:
-            if overview.is_garage:
-                return "garage"
-            if overview.is_gate:
-                return "gate"
-        # No live read: fall back to a product code the operator reported before
-        # (persisted), so a known garage stays a garage through telemetry gaps.
+    def _known_family(self) -> str | None:
+        """Steps 1-3 of :meth:`_resolve_family`: everything short of a wake."""
+        data = self._device_data or {}
+        family = _overview_family(data.get("overview"))
+        if family is not None:
+            return family
         learned = self.coordinator.learned_family(self._serial)
         if learned is not None:
             return learned
-        # Still unknown -- e.g. a battery-backed garage that keeps its telemetry
-        # asleep and has never reported a PC code. Classify from the cloud
-        # listing's productType, which is reliable for the garage (sectional
-        # door) models. Returns None for anything not positively a garage, so the
-        # caller keeps its safe default.
-        data = self._device_data or {}
+        # productType is reliable for the garage (sectional door) models and
+        # returns None for anything else, so it never mislabels a gate.
         device = data.get("device")
         return enums.family_from_product_type(getattr(device, "product_type", None))
+
+    async def _resolve_family(self, mac) -> str | None:
+        """Return "garage", "gate" or None for this operator.
+
+        Sources, cheapest first, so a known operator is classified without waking
+        it (a wake costs up to the full telemetry timeout on an operator that
+        keeps its telemetry asleep, and that wait sits in front of the trigger):
+          1. telemetry already cached this run (product code or frame shape);
+          2. a product code the operator reported before (persisted);
+          3. the cloud listing's productType -- positive for garage models only;
+          4. a live telemetry read, the last resort.
+        None means we couldn't classify the operator, so the caller uses the
+        safe default (never the garage command) and withholds gate-only controls.
+        """
+        family = self._known_family()
+        if family is not None:
+            return family
+        return _overview_family(await self._read_overview(mac))
 
     async def async_update(self) -> None:
         """Refresh on explicit request, including the slow MQTT telemetry.

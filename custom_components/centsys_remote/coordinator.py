@@ -96,6 +96,9 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # takes precedence over the cloud poll while fresh so the cover *and*
         # the operator-status sensor reflect movement in real time.
         self._live_status: dict[str, tuple[str, float]] = {}
+        # When the latest cloud poll started (monotonic). A live label past its
+        # TTL is held until a poll that started after the TTL replaces it.
+        self._poll_started = 0.0
         # Serials currently streaming deviceOverview after a TRG/PED press.
         self._live_following: set[str] = set()
         # -inf, not 0: monotonic() is time since boot, so a zero start would
@@ -128,6 +131,9 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # The persistent live listener (Wi-Fi), when enabled via options. None
         # means the legacy poll + post-press follow are the telemetry producers.
         self._live_listener: Any = None
+        # Garage status frames from the kept-open trigger connection: the first
+        # "opening"/"closing" frame of a press arrives only there.
+        self.client.set_garage_frame_callback(self._on_garage_frame)
 
     def async_spawn(self, coro, *, name: str) -> None:
         """Start a best-effort background job owned by this config entry.
@@ -164,6 +170,7 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
+        await self.client.close_trigger_link()
         await super().async_shutdown()
 
     def set_live_gate_status(self, key: str, label: str | None) -> None:
@@ -227,6 +234,15 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.hass.loop.call_soon_threadsafe(
             functools.partial(self.ingest_overview, serial, overview, live=True)
         )
+
+    def _on_garage_frame(self, serial: str, payload: bytes) -> None:
+        """Push a garage's door status from a trigger-link frame (worker thread)."""
+        from .api import mqtt_remote
+
+        label = mqtt_remote.garage_status_from_frame(payload)
+        if label is None:
+            return
+        self.hass.loop.call_soon_threadsafe(self.set_live_gate_status, serial, label)
 
     def set_overview(self, serial: str, overview: Any) -> None:
         """Cache an on-demand MQTT overview and surface it to entities.
@@ -331,8 +347,10 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 pass
             finally:
                 self._live_following.discard(serial)
-                # Drop live so the cloud poll is authoritative after the follow.
-                self.set_live_gate_status(serial, None)
+                # Hand over to the cloud poll. The live label is NOT dropped
+                # here: the cloud status can still be the stale mid-travel
+                # value, so the label stays until a poll that started after its
+                # TTL replaces it (see _live_status_label).
                 await self.async_request_refresh()
 
         self.async_spawn(_runner(), name=f"centsys_follow_{serial}")
@@ -343,12 +361,18 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if entry is None:
             return None
         label, expiry = entry
-        if time.monotonic() >= expiry:
+        if time.monotonic() < expiry:
+            return label
+        # Past its TTL. The cloud status fetched while the door moved is stale
+        # (it once showed a closed garage as "open"), so keep the last real
+        # position until a poll that started after the TTL has replaced it.
+        if self._poll_started > expiry:
             del self._live_status[key]
             return None
         return label
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+        poll_started = time.monotonic()
         try:
             devices = await self.client.get_devices()
             # Union a second discovery source: operators where this number is an
@@ -384,6 +408,9 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         status.theft_alarm_state,
                         status.theft_alarm_state_label,
                     )
+            # Only a poll that fetched fresh cloud status may replace a held
+            # live label; a failed one leaves the old (stale) data in place.
+            self._poll_started = poll_started
         except CentsysAuthError as err:
             # Token rejected -> prompt the user to sign in again.
             raise ConfigEntryAuthFailed(str(err)) from err

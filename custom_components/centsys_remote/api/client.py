@@ -160,6 +160,10 @@ class CentsysRemoteClient:
         self._gweb_access_base = bases["gweb_access"]
         self._gweb_smart_base = bases["gweb_smart"]
         self._mqtt_host = bases["mqtt"]
+        # Kept-open garage trigger connection (mqtt_remote.SystpLink), lazily built.
+        self._trigger_link = None
+        # on_frame(serial, payload) for garage status frames on that link.
+        self._garage_frame_cb = None
 
         # GWeb session token ("<hex>|<base64>"), derived after login.
         self._gweb_token: str | None = None
@@ -1028,34 +1032,88 @@ class CentsysRemoteClient:
         The action is a single toggle (open -> stop -> close), like the app's
         button. Returns True if the operator reported movement.
         """
-        import uuid
-
-        from . import mqtt_remote, packets
+        from . import packets
 
         mac4 = packets.parse_mac(mac)
         cmd01 = packets.build_cmd01(self.mobile_number, mac4)
         systp_auth = packets.build_systp_auth(mac4, self.mobile_number)
         systp_trigger = packets.build_systp_trigger()
 
-        cert_pem, key_pem, _client_id, host = await self._mqtt_session()
+        link = await self._systp_link()
+        try:
+            ok = await self._run_mqtt(
+                lambda: link.trigger(
+                    serial=serial,
+                    cmd01=cmd01,
+                    systp_auth=systp_auth,
+                    systp_trigger=systp_trigger,
+                    timeout=timeout,
+                ),
+            )
+        except BaseException:
+            await self.close_trigger_link()
+            raise
+        if not ok:
+            # Start the next press on a fresh connection.
+            await self.close_trigger_link()
+        return ok
 
-        return await self._run_mqtt(
-            lambda: mqtt_remote.trigger_systp_blocking(
+    async def _systp_link(self):
+        """The kept-open garage trigger connection, (re)built when needed.
+
+        Rebuilt when the certificate or broker changes. Its connection id has
+        its own suffix so the broker never refuses it as a duplicate of the
+        listener, the telemetry reads or the phone app.
+        """
+        from . import mqtt_remote
+
+        cert_pem, key_pem, _client_id, host = await self._mqtt_session()
+        link = self._trigger_link
+        if link is not None and (link.cert_pem != cert_pem or link.host != host):
+            await self.close_trigger_link()
+            link = None
+        if link is None:
+            link = mqtt_remote.SystpLink(
                 host=host,
                 port=const.MQTT_PORT,
+                conn_client_id=f"{self.mobile_number}{const.TRIGGER_CLIENT_SUFFIX}",
                 # The operator authorises the action against the plain account
-                # number (UserProperty), not the ``mcr:`` connection id.
-                conn_client_id=f"{self.mobile_number}:{uuid.uuid4().hex[:8]}",
+                # number (UserProperty), not the connection id.
                 user_client_id=self.mobile_number,
-                serial=serial,
                 cert_pem=cert_pem,
                 key_pem=key_pem,
-                cmd01=cmd01,
-                systp_auth=systp_auth,
-                systp_trigger=systp_trigger,
-                timeout=timeout,
-            ),
-        )
+            )
+            link.on_frame = self._garage_frame_cb
+            self._trigger_link = link
+        return link
+
+    def set_garage_frame_callback(self, callback) -> None:
+        """Receive ``callback(serial, payload)`` for each garage status frame.
+
+        Called on an MQTT worker thread for every ``sysTpUrc``/``deviceOverview``
+        frame on the kept-open trigger connection.
+        """
+        self._garage_frame_cb = callback
+        if self._trigger_link is not None:
+            self._trigger_link.on_frame = callback
+
+    async def warm_trigger_link(self, serial: str | None = None) -> None:
+        """Open the garage trigger connection ahead of the first press."""
+        link = await self._systp_link()
+        try:
+            await self._run_mqtt(lambda: link.warm(serial))
+        except Exception:
+            await self.close_trigger_link()
+            raise
+
+    async def close_trigger_link(self) -> None:
+        """Close the kept-open garage trigger connection, if any."""
+        import asyncio
+
+        link = self._trigger_link
+        self._trigger_link = None
+        if link is not None:
+            await asyncio.get_running_loop().run_in_executor(None, link.close)
 
     def _wake_packet(self, mac: str | bytes | None) -> bytes:
         """Build the cmd 01 identity packet used to wake telemetry (no actuation).

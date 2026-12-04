@@ -14,6 +14,7 @@ close disabled when closed) correctly reflects the real gate position.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 from homeassistant.components.cover import (
@@ -39,6 +40,9 @@ from .entity import (
 # How long / how often to re-poll a GSM operator's live IO states after a trigger.
 LIVE_FOLLOW_SECONDS = 75.0
 GSM_LIVE_POLL_SECONDS = 3.0
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -79,6 +83,22 @@ class CentsysGateCover(CentsysEntity, CoverEntity):
     def __init__(self, coordinator: CentsysCoordinator, serial: str) -> None:
         super().__init__(coordinator, serial)
         self._attr_unique_id = f"{serial}_gate"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # Open the garage trigger connection now, so the first press does not
+        # pay for the TLS connect. Only for an operator already known to be a
+        # garage -- classifying one here must not wake it.
+        if self._known_family() == "garage":
+            self.coordinator.async_spawn(
+                self._warm_trigger(), name=f"centsys warm trigger {self._serial}"
+            )
+
+    async def _warm_trigger(self) -> None:
+        try:
+            await self.coordinator.client.warm_trigger_link(self._serial)
+        except Exception as err:  # noqa: BLE001 - the press connects on demand
+            _LOGGER.debug("Garage trigger warm-up failed for %s: %s", self._serial, err)
 
     @property
     def _status(self):

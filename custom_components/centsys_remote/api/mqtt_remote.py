@@ -546,6 +546,20 @@ def parse_device_overview(
     )
 
 
+def garage_status_from_frame(payload: bytes) -> str | None:
+    """The door status in a garage ``sysTpUrc``/``deviceOverview`` frame, or None.
+
+    Both topics carry the same garage layout: a 4-byte header, then the body
+    whose byte 12 is the status (see the garage branch of
+    :func:`parse_device_overview`). Only the status is read, so a frame whose
+    other fields differ cannot corrupt the cached telemetry.
+    """
+    body = bytes(payload)[4:]
+    if len(body) < _LAYOUT_MIN_LEN["sdo5"]:
+        return None
+    return _SDO_GATE_STATUS.get(body[12])
+
+
 def overview_from_message(msg, *, strict: bool = False) -> DeviceOverview | None:
     """Decode a deviceOverview MQTT message into telemetry, or None if unusable.
 
@@ -781,135 +795,316 @@ def open_gate_blocking(
         return False
 
 
-def trigger_systp_blocking(
-    *,
-    host: str,
-    port: int,
-    conn_client_id: str,
-    user_client_id: str,
-    serial: str,
-    cert_pem: bytes,
-    key_pem: bytes,
-    cmd01: bytes,
-    systp_auth: bytes,
-    systp_trigger: bytes,
-    timeout: float = 8.0,
-) -> bool:
-    """Actuate a garage-door operator over the systp ("Wireless App") channel.
+class SystpLink:
+    """A kept-open broker connection that actuates garage operators over systp.
 
     Garage operators reject the userRemoteTrigger activation channel used by
     :func:`open_gate_blocking`; they actuate only through an INFRATP command
     frame on ``<serial>/systp`` (the operator logs it as "Door trigger through
-    Wireless App"). The sequence: clear any stale session, ``connectionRequest``
-    (expect 0xff = a free session), a cmd 01 identity to wake the MCU, an
-    ``AuthMobilePhoneA`` frame to authenticate the session as the account
-    number, then the ``Trigger`` frame.
+    Wireless App"). The sequence per press: ``connectionRequest`` (expect 0xff =
+    a free session; on 0x00 release the stale session and retry), a cmd 01
+    identity to wake the MCU, an ``AuthMobilePhoneA`` frame to authenticate the
+    session as the account number, then the ``Trigger`` frame, and finally a
+    ``disconnect`` publish to release the operator's control session.
+
+    The MQTT connection itself (TCP + mutual TLS + subscribe) is kept open
+    between presses, so a press only pays for the operator exchange. paho
+    reconnects it in the background if the broker drops it; a link that fails a
+    press is closed by its owner and rebuilt on the next one.
 
     ``user_client_id`` is the ClientId UserProperty the operator authorises
-    against -- the plain account number (NOT the ``mcr:`` connection id), which
-    is what the app sends. Success is confirmed by the operator's live status
-    push (``sysTpUrc``/``deviceOverview``) that follows actuation: the trigger's
-    own ``responseTest`` ack is not a reliable Ok/NotAuth signal here. Returns
-    True if the operator reported movement within ``timeout``.
-
-    Blocking (paho loop in a background thread); run via ``loop.run_in_executor``.
+    against -- the plain account number (NOT the connection id), which is what
+    the app sends. Every method blocks; call them from an executor.
     """
-    from paho.mqtt.packettypes import PacketTypes
-    from paho.mqtt.properties import Properties
 
-    t_req = f"{serial}/connectionRequest"
-    t_req_resp = f"{serial}/connectionRequestResponse"
-    t_trig = f"{serial}/userRemoteTrigger"
-    t_trig_resp = f"{serial}/userRemoteTriggerResponse"
-    t_systp = f"{serial}/systp"
-    t_resp = f"{serial}/responseTest"
-    t_sysurc = f"{serial}/sysTpUrc"
-    t_overview = f"{serial}/deviceOverview"
-    t_disc = f"{serial}/disconnect"
+    # The operator's ack for AuthMobilePhoneA usually lands in ~0.3 s. Send the
+    # Trigger on the ack, or after this cap (the ack is not a reliable Ok/NotAuth
+    # signal on garages, so its absence is not a failure).
+    AUTH_ACK_WAIT = 0.5
+    # Pause after releasing a stale control session before asking again.
+    RELEASE_PAUSE = 1.0
+    CONNECT_ATTEMPTS = 5
 
-    subscribed = threading.Event()
-    conn_q: list[bytes] = []
-    conn_resp = threading.Event()
-    cmd02_evt = threading.Event()
-    cmd02_q: list[bytes] = []
-    moved = threading.Event()
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        conn_client_id: str,
+        user_client_id: str,
+        cert_pem: bytes,
+        key_pem: bytes,
+        keepalive: int = 60,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.cert_pem = cert_pem
+        self._conn_client_id = conn_client_id
+        self._user_client_id = user_client_id
+        self._key_pem = key_pem
+        self._keepalive = keepalive
+        self._client = None
+        self._connected = threading.Event()
+        self._press_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._serials: set[str] = set()
+        self._pending_subs: dict[int, threading.Event] = {}
+        self._handler = None
+        self._closed = False
+        # Optional ``on_frame(serial, payload)``, called (on the paho thread) for
+        # every status frame the garage pushes on this connection, in or out of
+        # a press -- the first "opening" frame arrives only here.
+        self.on_frame = None
 
-    def on_connect(client, userdata, flags, reason_code, properties=None):
-        client.subscribe(
-            [(t_req_resp, 1), (t_trig_resp, 0), (t_resp, 1), (t_sysurc, 1), (t_overview, 1)]
-        )
+    # -- connection ------------------------------------------------------
 
-    def on_subscribe(client, userdata, mid, reason_codes, properties=None):
-        subscribed.set()
+    def _topics(self, serial: str) -> list[tuple[str, int]]:
+        return [
+            (f"{serial}/connectionRequestResponse", 1),
+            (f"{serial}/userRemoteTriggerResponse", 0),
+            (f"{serial}/responseTest", 1),
+            (f"{serial}/sysTpUrc", 1),
+            (f"{serial}/deviceOverview", 1),
+        ]
 
-    def on_message(client, userdata, msg):
+    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        if getattr(reason_code, "is_failure", False):
+            _LOGGER.warning("MQTT systp link: connect refused (%s)", reason_code)
+            return
+        # clean_start drops subscriptions on every (re)connect: restore them.
+        with self._state_lock:
+            serials = list(self._serials)
+        for serial in serials:
+            client.subscribe(self._topics(serial))
+        self._connected.set()
+
+    def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
+        self._connected.clear()
+
+    def _on_subscribe(self, client, userdata, mid, reason_codes, properties=None):
+        with self._state_lock:
+            evt = self._pending_subs.pop(mid, None)
+        if evt is not None:
+            evt.set()
+
+    def _on_message(self, client, userdata, msg):
         _LOGGER.debug("MQTT <- %s (%dB) %s", msg.topic, len(msg.payload), msg.payload.hex(" "))
-        if msg.topic == t_req_resp:
-            conn_q.append(bytes(msg.payload))
-            conn_resp.set()
-        elif msg.topic == t_trig_resp:
-            cmd02_q.append(bytes(msg.payload))
-            cmd02_evt.set()
-        elif msg.topic in (t_sysurc, t_overview) and msg.payload:
-            # Any live-status push after the trigger confirms the operator moved.
-            moved.set()
+        handler = self._handler
+        if handler is not None:
+            handler(msg)
+        on_frame = self.on_frame
+        serial, _, kind = msg.topic.rpartition("/")
+        if on_frame is not None and kind in ("sysTpUrc", "deviceOverview") and msg.payload:
+            try:
+                on_frame(serial, bytes(msg.payload))
+            except Exception:  # noqa: BLE001 - a consumer bug must not stop the link
+                _LOGGER.exception("MQTT systp link: status frame callback failed")
 
-    def props(response_topic: str) -> "Properties":
-        p = Properties(PacketTypes.PUBLISH)
-        p.ResponseTopic = response_topic
-        # The operator authorises the action against the plain account number.
-        p.UserProperty = [("ClientId", user_client_id)]
-        return p
+    def _connect(self, timeout: float) -> None:
+        import paho.mqtt.client as mqtt
 
-    with operator_session(
-        host=host,
-        port=port,
-        client_id=conn_client_id,
-        cert_pem=cert_pem,
-        key_pem=key_pem,
-        on_connect=on_connect,
-        on_subscribe=on_subscribe,
-        on_message=on_message,
-        on_close=lambda c: c.publish(t_disc, b"", qos=0, properties=props(t_req_resp)),
-    ) as client:
-        if not subscribed.wait(timeout):
-            _LOGGER.warning("MQTT systp: subscriptions never confirmed")
-            return False
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=self._conn_client_id,
+            protocol=mqtt.MQTTv5,
+        )
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_subscribe = self._on_subscribe
+        client.on_message = self._on_message
+        client.reconnect_delay_set(min_delay=1, max_delay=30)
+        # The SSL context loads the PEMs when it is built, so the temp files can
+        # go straight away; reconnects reuse the context.
+        cert_file = key_file = None
+        try:
+            fd_c, cert_file = tempfile.mkstemp(suffix=".pem")
+            os.write(fd_c, self.cert_pem)
+            os.close(fd_c)
+            fd_k, key_file = tempfile.mkstemp(suffix=".pem")
+            os.write(fd_k, self._key_pem)
+            os.close(fd_k)
+            configure_mqtt_tls(client, certfile=cert_file, keyfile=key_file)
+        finally:
+            for f in (cert_file, key_file):
+                if f and os.path.exists(f):
+                    try:
+                        os.unlink(f)
+                    except OSError:
+                        pass
+        self._connected.clear()
+        try:
+            client.connect(self.host, self.port, keepalive=self._keepalive, clean_start=True)
+        except ssl.SSLError as err:
+            if "CERTIFICATE_EXPIRED" in str(err).upper():
+                from .exceptions import CentsysCertExpiredError
 
-        # Clear any stale session this account already holds, then claim a fresh
-        # one. The operator serves a single control session: 0xff = granted,
-        # 0x00 = still held by another client (the systp auth would be ignored).
-        client.publish(t_disc, b"", qos=1, properties=props(t_req_resp))
-        time.sleep(1.5)
-        granted = False
-        for _ in range(5):
-            conn_resp.clear()
-            client.publish(t_req, b"", qos=2, properties=props(t_req_resp))
-            if conn_resp.wait(timeout) and conn_q and conn_q[-1] == b"\xff":
-                granted = True
-                break
-            time.sleep(0.8)
-        if not granted:
-            _LOGGER.warning(
-                "MQTT systp: no free session (connectionRequestResponse=%s)",
-                conn_q[-1].hex() if conn_q else None,
-            )
-            return False
+                raise CentsysCertExpiredError(
+                    "The Centsys broker rejected the connection citing an expired "
+                    "certificate. This is a provider-side outage that affects all "
+                    "clients (the official app included); gate control resumes once "
+                    "Centsys resolves it."
+                ) from err
+            raise
+        client.loop_start()
+        self._client = client
+        if self._closed:  # closed (entry unloaded) while we connected
+            self._client = None
+            client.loop_stop()
+            client.disconnect()
+            raise RuntimeError("MQTT systp link is closed")
+        if not self._connected.wait(timeout):
+            self._drop_client()
+            raise TimeoutError("MQTT systp link: broker did not accept the connection")
 
-        # Wake the MCU (cmd 01 identity on the userRemoteTrigger channel).
-        client.publish(t_trig, cmd01, qos=0, properties=props(t_trig_resp))
-        cmd02_evt.wait(timeout)
+    def _ensure_connected(self, timeout: float) -> None:
+        if self._closed:
+            raise RuntimeError("MQTT systp link is closed")
+        if self._client is not None:
+            # A live link, or one paho is reconnecting right now.
+            if self._connected.wait(min(timeout, 3.0)):
+                return
+            self._drop_client()
+        self._connect(timeout)
 
-        # Authenticate the systp session, then actuate.
-        client.publish(t_systp, systp_auth, qos=2, properties=props(t_resp))
-        time.sleep(0.5)
-        client.publish(t_systp, systp_trigger, qos=2, properties=props(t_resp))
+    def _ensure_subscribed(self, serial: str, timeout: float) -> None:
+        with self._state_lock:
+            if serial in self._serials:
+                return
+            self._serials.add(serial)
+        evt = threading.Event()
+        with self._state_lock:
+            _result, mid = self._client.subscribe(self._topics(serial))
+            self._pending_subs[mid] = evt
+        if not evt.wait(timeout):
+            with self._state_lock:
+                self._serials.discard(serial)
+            raise TimeoutError("MQTT systp link: subscriptions never confirmed")
 
-        if moved.wait(timeout):
-            _LOGGER.debug("MQTT systp: operator reported movement")
-            return True
-        _LOGGER.warning("MQTT systp: trigger sent but no movement reported")
-        return False
+    def warm(self, serial: str | None = None, timeout: float = 10.0) -> None:
+        """Open the connection (and subscribe ``serial``) ahead of a press."""
+        with self._press_lock:
+            self._ensure_connected(timeout)
+            if serial:
+                self._ensure_subscribed(serial, timeout)
+
+    def close(self) -> None:
+        """Disconnect for good; the owner builds a new link for the next press."""
+        self._closed = True
+        self._drop_client()
+
+    def _drop_client(self) -> None:
+        client, self._client = self._client, None
+        self._connected.clear()
+        with self._state_lock:
+            self._serials.clear()
+            self._pending_subs.clear()
+        if client is not None:
+            try:
+                client.loop_stop()
+                client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- actuation -------------------------------------------------------
+
+    def trigger(
+        self,
+        *,
+        serial: str,
+        cmd01: bytes,
+        systp_auth: bytes,
+        systp_trigger: bytes,
+        timeout: float = 8.0,
+    ) -> bool:
+        """Toggle one garage operator. True if it reported movement in ``timeout``."""
+        from paho.mqtt.packettypes import PacketTypes
+        from paho.mqtt.properties import Properties
+
+        t_req = f"{serial}/connectionRequest"
+        t_req_resp = f"{serial}/connectionRequestResponse"
+        t_trig = f"{serial}/userRemoteTrigger"
+        t_trig_resp = f"{serial}/userRemoteTriggerResponse"
+        t_systp = f"{serial}/systp"
+        t_resp = f"{serial}/responseTest"
+        t_sysurc = f"{serial}/sysTpUrc"
+        t_overview = f"{serial}/deviceOverview"
+        t_disc = f"{serial}/disconnect"
+
+        conn_q: list[bytes] = []
+        conn_resp = threading.Event()
+        cmd02_evt = threading.Event()
+        ack_evt = threading.Event()
+        moved = threading.Event()
+        triggered = threading.Event()
+
+        def handler(msg) -> None:
+            if msg.topic == t_req_resp:
+                conn_q.append(bytes(msg.payload))
+                conn_resp.set()
+            elif msg.topic == t_trig_resp:
+                cmd02_evt.set()
+            elif msg.topic == t_resp:
+                ack_evt.set()
+            elif msg.topic in (t_sysurc, t_overview) and msg.payload and triggered.is_set():
+                # Any live-status push after the trigger confirms the operator moved.
+                moved.set()
+
+        def props(response_topic: str) -> "Properties":
+            p = Properties(PacketTypes.PUBLISH)
+            p.ResponseTopic = response_topic
+            # The operator authorises the action against the plain account number.
+            p.UserProperty = [("ClientId", self._user_client_id)]
+            return p
+
+        with self._press_lock:
+            self._ensure_connected(timeout)
+            self._ensure_subscribed(serial, timeout)
+            client = self._client
+            self._handler = handler
+            try:
+                # Claim the operator's single control session: 0xff = granted,
+                # 0x00 = still held by another client (the systp auth would be
+                # ignored). Ask first -- normally it is free -- and only on 0x00
+                # release the stale session and ask again.
+                granted = False
+                for _ in range(self.CONNECT_ATTEMPTS):
+                    conn_resp.clear()
+                    client.publish(t_req, b"", qos=2, properties=props(t_req_resp))
+                    if conn_resp.wait(timeout) and conn_q and conn_q[-1] == b"\xff":
+                        granted = True
+                        break
+                    client.publish(t_disc, b"", qos=1, properties=props(t_req_resp))
+                    time.sleep(self.RELEASE_PAUSE)
+                if not granted:
+                    _LOGGER.warning(
+                        "MQTT systp: no free session (connectionRequestResponse=%s)",
+                        conn_q[-1].hex() if conn_q else None,
+                    )
+                    return False
+
+                # Wake the MCU (cmd 01 identity on the userRemoteTrigger channel).
+                client.publish(t_trig, cmd01, qos=0, properties=props(t_trig_resp))
+                cmd02_evt.wait(timeout)
+
+                # Authenticate the systp session, then actuate on its ack.
+                ack_evt.clear()
+                client.publish(t_systp, systp_auth, qos=2, properties=props(t_resp))
+                ack_evt.wait(self.AUTH_ACK_WAIT)
+                triggered.set()
+                client.publish(t_systp, systp_trigger, qos=2, properties=props(t_resp))
+
+                if moved.wait(timeout):
+                    _LOGGER.debug("MQTT systp: operator reported movement")
+                    return True
+                _LOGGER.warning("MQTT systp: trigger sent but no movement reported")
+                return False
+            finally:
+                self._handler = None
+                # Release the operator's control session for the app and others.
+                try:
+                    client.publish(t_disc, b"", qos=0, properties=props(t_req_resp))
+                except Exception:  # noqa: BLE001 - best-effort release
+                    pass
 
 
 def follow_overview_blocking(
