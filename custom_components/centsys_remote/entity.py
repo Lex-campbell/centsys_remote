@@ -14,6 +14,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api import enums
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import CentsysCoordinator
 
@@ -114,7 +115,17 @@ class CentsysEntity(CoordinatorEntity[CentsysCoordinator]):
                 return "gate"
         # No live read: fall back to a product code the operator reported before
         # (persisted), so a known garage stays a garage through telemetry gaps.
-        return self.coordinator.learned_family(self._serial)
+        learned = self.coordinator.learned_family(self._serial)
+        if learned is not None:
+            return learned
+        # Still unknown -- e.g. a battery-backed garage that keeps its telemetry
+        # asleep and has never reported a PC code. Classify from the cloud
+        # listing's productType, which is reliable for the garage (sectional
+        # door) models. Returns None for anything not positively a garage, so the
+        # caller keeps its safe default.
+        data = self._device_data or {}
+        device = data.get("device")
+        return enums.family_from_product_type(getattr(device, "product_type", None))
 
     async def async_update(self) -> None:
         """Refresh on explicit request, including the slow MQTT telemetry.

@@ -59,7 +59,8 @@ class BeamStatus(IntEnum):
 # Operator families keyed by the product code the operator reports about itself
 # (the "PC" field in its live telemetry). This is normalised before lookup. Note
 # this is NOT the cloud device listing's ``productType``/``productCode``, which
-# are a different numbering and must not be used to choose an activation.
+# are a different numbering; for that fallback see ``family_from_product_type``.
+# Prefer this reported code when telemetry is available -- it is authoritative.
 _SLIDER_PRODUCT_CODES = frozenset({34, 43, 44, 45})
 _SWING_PRODUCT_CODES = frozenset({25})
 _GARAGE_PRODUCT_CODES = frozenset({41})
@@ -102,6 +103,31 @@ def gate_or_garage(code: int | None) -> str | None:
         return "garage"
     if family in ("slider", "swing"):
         return "gate"
+    return None
+
+
+# Cloud device-listing ``productType`` -> operator family. This is the listing's
+# own numbering (NOT the operator-reported "PC" code above); the two never share
+# a value. It is used only as a fallback when live telemetry is unavailable: a
+# battery-backed garage keeps its Wi-Fi telemetry asleep and never reports a PC
+# code, so ``product_family`` can't classify it, yet its family is well-defined
+# by the model it ships as. The garage types are the sectional-door operators
+# (``productType`` 2 = SDO4, 51 = SDO5); every other listed type is a sliding or
+# swing gate. Only garage types are enumerated: a non-garage falls through to the
+# safe default, so a missing gate type never routes to a garage command.
+_GARAGE_PRODUCT_TYPES = frozenset({2, 51})
+
+
+def family_from_product_type(product_type: int | None) -> str | None:
+    """Return "garage" for a sectional-door ``productType``, else None.
+
+    A fallback classifier for the cloud listing's ``productType`` when no live
+    telemetry is available (see :func:`product_family`). Returns None for any
+    type that is not a known garage, so the caller keeps its safe default rather
+    than guessing a gate is a garage.
+    """
+    if product_type in _GARAGE_PRODUCT_TYPES:
+        return "garage"
     return None
 
 

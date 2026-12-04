@@ -1002,17 +1002,59 @@ class CentsysRemoteClient:
     ) -> bool:
         """Trigger (open) the gate over MQTT. Returns True if acknowledged.
 
-        ``is_garage`` selects the default trigger activation (a telemetry- or
-        product-code-confirmed garage-door operator uses RUN, everything else
-        TRG). Pass ``activation_id`` to override (e.g. PED). Thin wrapper around
-        :meth:`send_activation`.
+        A confirmed garage-door operator actuates over the systp "Wireless App"
+        channel (:meth:`trigger_systp`) -- it rejects the userRemoteTrigger
+        activation channel that gates use. Everything else runs the
+        userRemoteTrigger handshake with TRG. Pass ``activation_id`` to force the
+        userRemoteTrigger channel with a specific action (e.g. PED).
         """
         from . import packets
 
+        if is_garage and activation_id is None:
+            return await self.trigger_systp(serial, mac=mac, timeout=timeout)
         if activation_id is None:
             activation_id = packets.trigger_activation_id(is_garage=is_garage)
         return await self.send_activation(
             serial, mac=mac, activation_id=activation_id, timeout=timeout
+        )
+
+    async def trigger_systp(
+        self, serial: str, *, mac: str | bytes, timeout: float = 8.0
+    ) -> bool:
+        """Actuate a garage-door operator over the systp ("Wireless App") channel.
+
+        Garage operators (e.g. the SDO5 SMART+) reject the userRemoteTrigger
+        channel; they actuate only via an INFRATP command on ``<serial>/systp``.
+        The action is a single toggle (open -> stop -> close), like the app's
+        button. Returns True if the operator reported movement.
+        """
+        import uuid
+
+        from . import mqtt_remote, packets
+
+        mac4 = packets.parse_mac(mac)
+        cmd01 = packets.build_cmd01(self.mobile_number, mac4)
+        systp_auth = packets.build_systp_auth(mac4, self.mobile_number)
+        systp_trigger = packets.build_systp_trigger()
+
+        cert_pem, key_pem, _client_id, host = await self._mqtt_session()
+
+        return await self._run_mqtt(
+            lambda: mqtt_remote.trigger_systp_blocking(
+                host=host,
+                port=const.MQTT_PORT,
+                # The operator authorises the action against the plain account
+                # number (UserProperty), not the ``mcr:`` connection id.
+                conn_client_id=f"{self.mobile_number}:{uuid.uuid4().hex[:8]}",
+                user_client_id=self.mobile_number,
+                serial=serial,
+                cert_pem=cert_pem,
+                key_pem=key_pem,
+                cmd01=cmd01,
+                systp_auth=systp_auth,
+                systp_trigger=systp_trigger,
+                timeout=timeout,
+            ),
         )
 
     def _wake_packet(self, mac: str | bytes | None) -> bytes:

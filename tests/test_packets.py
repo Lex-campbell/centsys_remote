@@ -58,3 +58,49 @@ def test_keep_open_activation_id() -> None:
     # Keep Open uses its own id on every family, distinct from the open ids.
     assert packets.ACTIVATION_KEEP_OPEN == 4
     assert packets.trigger_activation_id() != packets.ACTIVATION_KEEP_OPEN
+
+
+# --- systp ("Wireless App") command channel ---------------------------------
+#
+# Garage operators reject the userRemoteTrigger channel and actuate only via a
+# systp INFRATP frame. The one subtlety that makes or breaks it: the frame
+# header is BIG-ENDIAN (little-endian is silently rejected as NotAuthenticated).
+# Vectors below use a synthetic number/key -- never a real account number.
+
+_MAC4 = bytes([0x11, 0x22, 0x33, 0x44])  # synthetic operator key
+
+
+def test_encrypt_phone_number_algorithm() -> None:
+    # Per UTF-8 byte: XOR with the cycled 4-byte key, then swap nibbles.
+    #   '0'=0x30 ^ 0x11 = 0x21 -> 0x12
+    #   '1'=0x31 ^ 0x22 = 0x13 -> 0x31
+    #   '2'=0x32 ^ 0x33 = 0x01 -> 0x10
+    #   '3'=0x33 ^ 0x44 = 0x77 -> 0x77
+    assert packets.encrypt_phone_number("0123", _MAC4) == bytes([0x12, 0x31, 0x10, 0x77])
+    # Zero key leaves only the nibble swap: 'A'=0x41 -> 0x14.
+    assert packets.encrypt_phone_number("A", b"\x00\x00\x00\x00") == b"\x14"
+
+
+def test_systp_frame_header_is_big_endian() -> None:
+    # 134217816 = 0x08000058, payload b"\x01\x00" (size 2). Header: type, addr
+    # BE, size BE, isLastChunk.
+    frame = packets.build_systp_frame(packets.SYSTP_TRIGGER, b"\x01\x00")
+    assert frame == bytes.fromhex("0208000058000000020001" "00")
+    assert frame[0] == 2
+    assert frame[1:5] == (0x08000058).to_bytes(4, "big")
+    assert frame[5:9] == (2).to_bytes(4, "big")
+    assert frame[9] == 0
+    assert frame[10:] == b"\x01\x00"
+
+
+def test_build_systp_trigger_default_opens() -> None:
+    frame = packets.build_systp_trigger()
+    assert frame[1:5] == packets.SYSTP_TRIGGER.to_bytes(4, "big")
+    # TriggerInd is u16 LITTLE-endian in the payload (open = 1).
+    assert frame[10:] == b"\x01\x00"
+
+
+def test_build_systp_auth_wraps_encrypted_phone() -> None:
+    frame = packets.build_systp_auth(_MAC4, "0123")
+    assert frame[1:5] == packets.SYSTP_AUTH_MOBILE_PHONE_A.to_bytes(4, "big")
+    assert frame[10:] == packets.encrypt_phone_number("0123", _MAC4)
