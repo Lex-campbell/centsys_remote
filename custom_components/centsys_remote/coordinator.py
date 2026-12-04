@@ -235,11 +235,24 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             functools.partial(self.ingest_overview, serial, overview, live=True)
         )
 
-    def _on_garage_frame(self, serial: str, payload: bytes) -> None:
-        """Push a garage's door status from a trigger-link frame (worker thread)."""
+    def _on_garage_frame(self, serial: str, msg: Any) -> None:
+        """Ingest a status frame from the garage trigger link (worker thread).
+
+        A ``deviceOverview`` tagged with the operator's product code is decoded
+        in full (battery, beams, status ...) like any telemetry frame. Anything
+        else -- the ``sysTpUrc`` push that starts a move, or an untagged frame --
+        updates only the door status, read from the garage layout.
+        """
         from .api import mqtt_remote
 
-        label = mqtt_remote.garage_status_from_frame(payload)
+        if msg.topic.endswith("/deviceOverview") and mqtt_remote.reported_product_code(
+            msg.properties
+        ) is not None:
+            overview = mqtt_remote.overview_from_message(msg)
+            if overview is not None:
+                self._thread_safe_ingest(serial, overview)
+                return
+        label = mqtt_remote.garage_status_from_frame(msg.payload)
         if label is None:
             return
         self.hass.loop.call_soon_threadsafe(self.set_live_gate_status, serial, label)
@@ -281,6 +294,28 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         return enums.gate_or_garage(self._reported_codes.get(serial))
 
+    def known_family(self, serial: str, device: Any = None) -> str | None:
+        """"garage" or "gate" for this operator without waking it, else None.
+
+        Sources, most direct first: telemetry cached this run, a product code
+        the operator reported before (persisted), then the cloud listing's
+        productType -- positive for garage models only, so it never labels a
+        gate a garage. ``device`` is the cloud listing entry; looked up from the
+        last poll when omitted.
+        """
+        overview = self._overview.get(serial)
+        if overview is not None:
+            if overview.is_garage:
+                return "garage"
+            if overview.is_gate:
+                return "gate"
+        learned = self.learned_family(serial)
+        if learned is not None:
+            return learned
+        if device is None:
+            device = ((self.data or {}).get(serial) or {}).get("device")
+        return enums.family_from_product_type(getattr(device, "product_type", None))
+
     def is_known_gate(self, serial: str) -> bool:
         """Whether this operator is positively known to be a gate (not a garage).
 
@@ -313,6 +348,10 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         never branch on the mode -- they just report the press here.
         """
         if self._live_listener is not None and self._live_listener.active:
+            return
+        if self.known_family(serial) == "garage":
+            # The garage pushes its status on the kept-open trigger connection
+            # (see _on_garage_frame); a follow would only open a second session.
             return
         self.start_live_follow(serial)
 
@@ -743,6 +782,12 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         for device in devices:
             serial = device.serial_number
             if not serial or not getattr(device, "is_wifi_device", False):
+                continue
+            if self.known_family(serial, device) == "garage":
+                # A garage keeps its telemetry asleep: the wake never gets an
+                # answer and only blocks this loop for the full read timeout.
+                # Its status and telemetry arrive on the trigger connection
+                # instead (see _on_garage_frame).
                 continue
             try:
                 overview = await self.client.get_overview(

@@ -851,7 +851,7 @@ class SystpLink:
         self._pending_subs: dict[int, threading.Event] = {}
         self._handler = None
         self._closed = False
-        # Optional ``on_frame(serial, payload)``, called (on the paho thread) for
+        # Optional ``on_frame(serial, msg)``, called (on the paho thread) for
         # every status frame the garage pushes on this connection, in or out of
         # a press -- the first "opening" frame arrives only here.
         self.on_frame = None
@@ -896,7 +896,7 @@ class SystpLink:
         serial, _, kind = msg.topic.rpartition("/")
         if on_frame is not None and kind in ("sysTpUrc", "deviceOverview") and msg.payload:
             try:
-                on_frame(serial, bytes(msg.payload))
+                on_frame(serial, msg)
             except Exception:  # noqa: BLE001 - a consumer bug must not stop the link
                 _LOGGER.exception("MQTT systp link: status frame callback failed")
 
