@@ -51,7 +51,7 @@ A quick reference of what we've seen so far — ✅ works, ❌ can't work. The d
 | --- | --- | --- |
 | **Centurion D5-Evo SMART+** | Wi-Fi | ✅ Fully tested — control + pedestrian open + live status + diagnostics |
 | **Centurion D6 SMART+** | Wi-Fi | ✅ Tested — control + live status + diagnostics |
-| **Centurion SD05 SMART+** (garage door) | Wi-Fi | ✅ Tested — control + live status |
+| **Centurion SD05 SMART+** (garage door) | Wi-Fi | ✅ Fully tested — control + live door status + diagnostics |
 | **Centurion Vantage** (swing) | Wi-Fi | ✅ Reported working by a user — control + live status |
 | **G-SPEAK 4G** module | GSM/cellular | ✅ Tested — gate + auxiliary IOs (pedestrian, lock) |
 | **G-ULTRA 3G** module | GSM/cellular | ✅ Tested — gate + auxiliary IOs (pedestrian, lock, garage) |
@@ -83,11 +83,16 @@ There are no extra Python packages to install by hand — Home Assistant install
 
 ## Installation
 
-### HACS (custom repository)
+### HACS (recommended)
 
-1. In HACS, open the **⋮** menu → **Custom repositories**.
-2. Add `https://github.com/lex-campbell/centsys_remote` with category **Integration**.
-3. Find **Centsys Gate Remote** in HACS, **Download** it, then **restart Home Assistant**.
+Centsys Gate Remote is in the HACS default store.
+
+1. In Home Assistant, open **HACS** and search for **Centsys Gate Remote**.
+2. Open it, select **Download**, then **restart Home Assistant**.
+
+Or jump straight to it in HACS:
+
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=lex-campbell&repository=centsys_remote&category=integration)
 
 ### Manual (without HACS)
 

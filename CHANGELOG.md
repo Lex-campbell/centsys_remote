@@ -2,7 +2,11 @@
 
 Notable changes to the Centsys Gate Remote integration.
 
-## 0.7.0b1 (2026-12-04) — Garage doors: open from HA, fast, with live status (beta)
+## 0.7.0 (2026-12-04) — Garage doors: open from HA, fast, with live status
+
+Proper SDO5 SMART+ garage-door support, confirmed on live hardware — thanks to
+@byroncoetsee (#25, #26, #27). Update and restart Home Assistant; no re-setup
+needed.
 
 ### New: garage-door operators (SDO4 / SDO5)
 
@@ -29,9 +33,19 @@ fixed.
 
 ### Less background traffic for garages
 
-The integration no longer wakes a garage on a timer to read telemetry it never
-answers, and no longer opens a second connection to follow a garage after a
-press. Gates are unchanged.
+Once a garage has identified itself (from its first move onwards), the
+integration stops waking it on a timer to read telemetry it never answers, and
+no longer opens a second connection to follow it after a press. Gates are
+unchanged.
+
+### Fixed
+
+- **Open greys out when the gate or door is already open.** The cover now
+  reports its end-of-travel position, so Home Assistant disables **Open** on an
+  open operator the way it already disabled **Close** on a closed one. This also
+  applies to GSM/ULTRA covers with a status-feedback input.
+- **Garage doors show a garage icon by default.** Operators recognised as garage
+  doors now use Home Assistant's garage device class instead of gate.
 
 ## 0.6.4 (2026-10-30) — Stable release
 
