@@ -162,7 +162,7 @@ class CentsysRemoteClient:
         self._mqtt_host = bases["mqtt"]
         # Kept-open garage trigger connection (mqtt_remote.SystpLink), lazily built.
         self._trigger_link = None
-        # on_frame(serial, payload) for garage status frames on that link.
+        # on_frame(serial, msg) for garage status frames on that link.
         self._garage_frame_cb = None
 
         # GWeb session token ("<hex>|<base64>"), derived after login.
@@ -1050,7 +1050,10 @@ class CentsysRemoteClient:
                     timeout=timeout,
                 ),
             )
-        except BaseException:
+        except Exception:
+            # Not on cancellation (e.g. an automation restarted by a second
+            # press): the press thread is still using the link and finishes on
+            # its own, so closing the link under it would break that press.
             await self.close_trigger_link()
             raise
         if not ok:
@@ -1088,7 +1091,7 @@ class CentsysRemoteClient:
         return link
 
     def set_garage_frame_callback(self, callback) -> None:
-        """Receive ``callback(serial, payload)`` for each garage status frame.
+        """Receive ``callback(serial, msg)`` for each garage status frame.
 
         Called on an MQTT worker thread for every ``sysTpUrc``/``deviceOverview``
         frame on the kept-open trigger connection.

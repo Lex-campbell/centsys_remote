@@ -14,7 +14,6 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import enums
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import CentsysCoordinator
 
@@ -111,17 +110,8 @@ class CentsysEntity(CoordinatorEntity[CentsysCoordinator]):
 
     def _known_family(self) -> str | None:
         """Steps 1-3 of :meth:`_resolve_family`: everything short of a wake."""
-        data = self._device_data or {}
-        family = _overview_family(data.get("overview"))
-        if family is not None:
-            return family
-        learned = self.coordinator.learned_family(self._serial)
-        if learned is not None:
-            return learned
-        # productType is reliable for the garage (sectional door) models and
-        # returns None for anything else, so it never mislabels a gate.
-        device = data.get("device")
-        return enums.family_from_product_type(getattr(device, "product_type", None))
+        device = (self._device_data or {}).get("device")
+        return self.coordinator.known_family(self._serial, device)
 
     async def _resolve_family(self, mac) -> str | None:
         """Return "garage", "gate" or None for this operator.

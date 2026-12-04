@@ -170,7 +170,7 @@ def test_garage_status_from_frame() -> None:
 def test_status_frames_reach_on_frame_in_and_out_of_a_press() -> None:
     link, _fake = _link(grants=[b"\xff"])
     seen: list[tuple[str, bytes]] = []
-    link.on_frame = lambda serial, payload: seen.append((serial, payload))
+    link.on_frame = lambda serial, msg: seen.append((serial, msg.payload))
     assert _press(link) is True
     # A frame outside any press (e.g. the end-of-travel deviceOverview).
     link._on_message(None, None, _Msg(f"{SERIAL}/deviceOverview", _frame(3)))
@@ -182,8 +182,20 @@ def test_status_frames_reach_on_frame_in_and_out_of_a_press() -> None:
 def test_on_frame_errors_do_not_break_a_press() -> None:
     link, _fake = _link(grants=[b"\xff"])
 
-    def boom(serial, payload):
+    def boom(serial, msg):
         raise RuntimeError("consumer bug")
 
     link.on_frame = boom
     assert _press(link) is True
+
+
+def test_tagged_garage_overview_decodes_in_full() -> None:
+    # The garage tags deviceOverview with its product code (PC); the trigger
+    # link's consumer decodes such a frame in full via overview_from_message.
+    msg = _Msg(f"{SERIAL}/deviceOverview", _frame(3))
+    msg.properties = types.SimpleNamespace(UserProperty=[("PC", "39")])
+    assert mqtt_remote.reported_product_code(msg.properties) == 39
+    overview = mqtt_remote.overview_from_message(msg)
+    assert overview is not None
+    assert overview.family == "sdo5"
+    assert overview.gate_status == "closed"

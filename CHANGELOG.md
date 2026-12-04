@@ -2,6 +2,37 @@
 
 Notable changes to the Centsys Gate Remote integration.
 
+## 0.7.0b1 (2026-12-04) — Garage doors: open from HA, fast, with live status (beta)
+
+### New: garage-door operators (SDO4 / SDO5)
+
+Garage-door operators can now be opened and closed from Home Assistant. They
+reject the command channel that gates use, so the integration now sends garage
+presses over the same channel as the app's button. Like the remote, each press
+moves the door to its next step: open, stop, close.
+
+A garage keeps its status reporting asleep, so the integration recognises it
+from the cloud device list and from its own telemetry.
+
+### Faster presses
+
+A garage now starts moving about a second after you press it in Home Assistant,
+down from 20–40 seconds. The integration keeps one broker connection open for
+garage presses and no longer reads the door's status before each press.
+
+### Live garage status
+
+The garage cover shows **Opening** / **Closing** within about a second of a
+press, and **Open** / **Closed** when the door stops, from the door's own
+status messages. A short-lived "Open" flicker on a closed door after a move is
+fixed.
+
+### Less background traffic for garages
+
+The integration no longer wakes a garage on a timer to read telemetry it never
+answers, and no longer opens a second connection to follow a garage after a
+press. Gates are unchanged.
+
 ## 0.6.4 (2026-10-30) — Stable release
 
 First stable release since 0.6.0. It includes everything that shipped in the
