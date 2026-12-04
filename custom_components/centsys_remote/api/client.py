@@ -1028,7 +1028,7 @@ class CentsysRemoteClient:
         """Actuate a garage-door operator over the systp ("Wireless App") channel.
 
         Garage operators (e.g. the SDO5 SMART+) reject the userRemoteTrigger
-        channel; they actuate only via an INFRATP command on ``<serial>/systp``.
+        channel; they actuate only via a command frame on ``<serial>/systp``.
         The action is a single toggle (open -> stop -> close), like the app's
         button. Returns True if the operator reported movement.
         """

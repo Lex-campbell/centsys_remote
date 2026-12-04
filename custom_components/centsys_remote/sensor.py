@@ -62,12 +62,6 @@ def _status_label(attr: str) -> Callable[[dict[str, Any]], Any]:
     return _inner
 
 
-def _operator_status(data: dict[str, Any]) -> Any:
-    """Operator position from the cloud poll (live is applied in native_value)."""
-    status = data.get("status")
-    return status.operator_status_label if status else None
-
-
 def _overview_attr(attr: str) -> Callable[[dict[str, Any]], Any]:
     """Return a field off the cached MQTT DeviceOverview (battery, temp, ...)."""
 
@@ -94,7 +88,9 @@ SENSORS: tuple[CentsysSensorDescription, ...] = (
             "learn",
             "lost",
         ],
-        value_fn=_operator_status,
+        # Sourced from coordinator.gate_state (see native_value), the same
+        # live-then-poll position the cover shows.
+        value_fn=lambda data: None,
     ),
     CentsysSensorDescription(
         key="theft_alarm_state",
@@ -317,11 +313,8 @@ class CentsysSensor(CentsysEntity, SensorEntity):
         data = self._device_data
         if not data:
             return None
-        # Prefer TTL-aware live status for operator_status (same source as cover).
         if self.entity_description.key == "operator_status":
-            live = self.coordinator.live_gate_status(self._serial)
-            if live:
-                return live
+            return self.coordinator.gate_state(self._serial)
         # The product code is the operator-reported one the coordinator persists.
         if self.entity_description.key == "product_code":
             return self.coordinator.learned_product_code(self._serial)

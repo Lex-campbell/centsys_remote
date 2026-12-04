@@ -177,7 +177,7 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Push (or clear) a live gate-status label and refresh entities.
 
         Pass ``None`` to drop the live label so entities fall back to the poll.
-        Entities must read via :meth:`live_gate_status` (TTL-aware).
+        Entities must read via :meth:`gate_state` (TTL-aware).
         """
         if label is None:
             self._live_status.pop(key, None)
@@ -185,9 +185,18 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._live_status[key] = (label, time.monotonic() + LIVE_STATUS_TTL)
         self.async_update_listeners()
 
-    def live_gate_status(self, key: str) -> str | None:
-        """Live gate-status label for ``key`` if still within its TTL, else None."""
-        return self._live_status_label(key)
+    def gate_state(self, key: str) -> str | None:
+        """Gate position label for ``key``: the live one while fresh, else the poll's.
+
+        The single source of an operator's open/closed/moving state, so the
+        cover and the operator-status sensor can never disagree. None when
+        neither source knows.
+        """
+        live = self._live_status_label(key)
+        if live is not None:
+            return live
+        status = ((self.data or {}).get(key) or {}).get("status")
+        return status.gate_state if status is not None else None
 
     def ingest_overview(
         self,
@@ -315,14 +324,14 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         return enums.gate_or_garage(self._reported_codes.get(serial))
 
-    def known_family(self, serial: str, device: Any = None) -> str | None:
-        """"garage" or "gate" for this operator without waking it, else None.
+    def observed_family(self, serial: str) -> str | None:
+        """"garage" or "gate" from what the operator itself reported, else None.
 
-        Sources, most direct first: telemetry cached this run, a product code
-        the operator reported before (persisted), then the cloud listing's
-        productType -- positive for garage models only, so it never labels a
-        gate a garage. ``device`` is the cloud listing entry; looked up from the
-        last poll when omitted.
+        Telemetry cached this run, then a product code it reported before
+        (persisted). Unlike :meth:`known_family` this ignores the cloud
+        listing's productType, so it is the one to use for decisions that stop
+        us reading the operator: a label from the listing must stay correctable
+        by the operator's own telemetry.
         """
         overview = self._overview.get(serial)
         if overview is not None:
@@ -330,9 +339,19 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 return "garage"
             if overview.is_gate:
                 return "gate"
-        learned = self.learned_family(serial)
-        if learned is not None:
-            return learned
+        return self.learned_family(serial)
+
+    def known_family(self, serial: str, device: Any = None) -> str | None:
+        """"garage" or "gate" for this operator without waking it, else None.
+
+        :meth:`observed_family` first, then the cloud listing's productType,
+        which only ever answers "garage" (for the garage types) or None.
+        ``device`` is the cloud listing entry; looked up from the last poll
+        when omitted.
+        """
+        observed = self.observed_family(serial)
+        if observed is not None:
+            return observed
         if device is None:
             device = ((self.data or {}).get(serial) or {}).get("device")
         return enums.family_from_product_type(getattr(device, "product_type", None))
@@ -370,7 +389,7 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """
         if self._live_listener is not None and self._live_listener.active:
             return
-        if self.known_family(serial) == "garage":
+        if self.observed_family(serial) == "garage":
             # The garage pushes its status on the kept-open trigger connection
             # (see _on_garage_frame); a follow would only open a second session.
             return
@@ -804,11 +823,12 @@ class CentsysCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             serial = device.serial_number
             if not serial or not getattr(device, "is_wifi_device", False):
                 continue
-            if self.known_family(serial, device) == "garage":
+            if self.observed_family(serial) == "garage":
                 # A garage keeps its telemetry asleep: the wake never gets an
                 # answer and only blocks this loop for the full read timeout.
                 # Its status and telemetry arrive on the trigger connection
-                # instead (see _on_garage_frame).
+                # instead (see _on_garage_frame). Skipped only once the operator
+                # itself has said it is a garage, never on productType alone.
                 continue
             try:
                 overview = await self.client.get_overview(

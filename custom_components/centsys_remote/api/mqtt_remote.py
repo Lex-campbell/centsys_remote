@@ -799,12 +799,12 @@ class SystpLink:
     """A kept-open broker connection that actuates garage operators over systp.
 
     Garage operators reject the userRemoteTrigger activation channel used by
-    :func:`open_gate_blocking`; they actuate only through an INFRATP command
-    frame on ``<serial>/systp`` (the operator logs it as "Door trigger through
-    Wireless App"). The sequence per press: ``connectionRequest`` (expect 0xff =
-    a free session; on 0x00 release the stale session and retry), a cmd 01
-    identity to wake the MCU, an ``AuthMobilePhoneA`` frame to authenticate the
-    session as the account number, then the ``Trigger`` frame, and finally a
+    :func:`open_gate_blocking`; they actuate only through a command frame on
+    ``<serial>/systp`` (the operator logs it as "Door trigger through Wireless
+    App"). The sequence per press: ``connectionRequest`` (expect 0xff = a free
+    session; on 0x00 release the stale session and retry), a cmd 01 identity to
+    wake the MCU, an auth frame to authenticate the session as the account
+    number, then the trigger frame, and finally a
     ``disconnect`` publish to release the operator's control session.
 
     The MQTT connection itself (TCP + mutual TLS + subscribe) is kept open
@@ -817,8 +817,8 @@ class SystpLink:
     the app sends. Every method blocks; call them from an executor.
     """
 
-    # The operator's ack for AuthMobilePhoneA usually lands in ~0.3 s. Send the
-    # Trigger on the ack, or after this cap (the ack is not a reliable Ok/NotAuth
+    # The operator's ack for the auth frame usually lands in ~0.3 s. Send the
+    # trigger on the ack, or after this cap (the ack is not a reliable Ok/NotAuth
     # signal on garages, so its absence is not a failure).
     AUTH_ACK_WAIT = 0.5
     # Pause after releasing a stale control session before asking again.

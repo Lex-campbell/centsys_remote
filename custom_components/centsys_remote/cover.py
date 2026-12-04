@@ -7,8 +7,9 @@ and close pulse the same MQTT trigger (the gate decides direction from its own
 state) -- exactly how the physical remote and the app's button behave.
 
 We deliberately do NOT use ``assumed_state`` here: with the live follow keeping
-the reported state accurate, HA's default greying (open disabled when open,
-close disabled when closed) correctly reflects the real gate position.
+the reported state accurate, HA greys out open when the gate is open (via the
+end-of-travel position, see ``current_cover_position``) and close when it is
+closed, reflecting the real gate position.
 """
 
 from __future__ import annotations
@@ -73,16 +74,61 @@ async def async_setup_entry(
     async_setup_dynamic_entities(entry, coordinator, async_add_entities, _factory)
 
 
-class CentsysGateCover(CentsysEntity, CoverEntity):
-    """The gate operator as an HA cover."""
+# Cover position at the two ends of travel; anything else is reported as unknown.
+_END_POSITIONS = {"open": 100, "closed": 0}
 
-    _attr_device_class = CoverDeviceClass.GATE
+
+class _GateStateCover(CoverEntity):
+    """Cover state derived from one gate-position label (``_gate_state``).
+
+    Every state property reads the same label, so they cannot disagree.
+    """
+
+    @property
+    def _gate_state(self) -> str | None:
+        raise NotImplementedError
+
+    @property
+    def is_closed(self) -> bool | None:
+        state = self._gate_state
+        return None if state is None else state == "closed"
+
+    @property
+    def is_opening(self) -> bool:
+        return self._gate_state == "opening"
+
+    @property
+    def is_closing(self) -> bool:
+        return self._gate_state == "closing"
+
+    @property
+    def current_cover_position(self) -> int | None:
+        """100 when fully open, 0 when closed, else None (moving or part-way).
+
+        HA's frontend greys out "open" only for a cover at position 100, so
+        without it "open" stays active on an open gate. Supported features
+        stay OPEN | CLOSE, so no position slider appears.
+        """
+        return _END_POSITIONS.get(self._gate_state)
+
+
+class CentsysGateCover(CentsysEntity, _GateStateCover):
+    """A gate or garage-door operator as an HA cover."""
+
     _attr_supported_features = CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
     _attr_name = None  # primary entity -> use the device name
 
     def __init__(self, coordinator: CentsysCoordinator, serial: str) -> None:
         super().__init__(coordinator, serial)
         self._attr_unique_id = f"{serial}_gate"
+
+    @property
+    def device_class(self) -> CoverDeviceClass:
+        # A property, not a fixed attribute: a garage can be recognised only
+        # after setup (e.g. from its first move). Unclassified stays a gate.
+        if self.coordinator.known_family(self._serial) == "garage":
+            return CoverDeviceClass.GARAGE
+        return CoverDeviceClass.GATE
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -101,38 +147,8 @@ class CentsysGateCover(CentsysEntity, CoverEntity):
             _LOGGER.debug("Garage trigger warm-up failed for %s: %s", self._serial, err)
 
     @property
-    def _status(self):
-        data = self._device_data
-        return data.get("status") if data else None
-
-    @property
-    def _live(self) -> str | None:
-        """Live gate status from the coordinator, if still within its TTL."""
-        return self.coordinator.live_gate_status(self._serial)
-
-    @property
-    def is_closed(self) -> bool | None:
-        live = self._live
-        if live is not None:
-            return live == "closed"
-        status = self._status
-        return status.is_closed if status else None
-
-    @property
-    def is_opening(self) -> bool:
-        live = self._live
-        if live is not None:
-            return live == "opening"
-        status = self._status
-        return bool(status and status.is_opening)
-
-    @property
-    def is_closing(self) -> bool:
-        live = self._live
-        if live is not None:
-            return live == "closing"
-        status = self._status
-        return bool(status and status.is_closing)
+    def _gate_state(self) -> str | None:
+        return self.coordinator.gate_state(self._serial)
 
     async def _trigger(self) -> None:
         data = self._device_data or {}
@@ -212,7 +228,7 @@ class CentsysSharedGateCover(CentsysSharedEntity, CoverEntity):
         await self._trigger()
 
 
-class CentsysGsmGateCover(CentsysGsmEntity, CoverEntity):
+class CentsysGsmGateCover(CentsysGsmEntity, _GateStateCover):
     """A legacy GSM/ULTRA gate as an HA cover.
 
     Operators with a status-feedback input report their live position (via the
@@ -233,36 +249,13 @@ class CentsysGsmGateCover(CentsysGsmEntity, CoverEntity):
         self._polling = False
 
     @property
-    def _live(self) -> str | None:
-        """Live gate position from the coordinator, if still within its TTL."""
-        return self.coordinator.live_gate_status(self._key)
-
-    @property
     def _gate_state(self) -> str | None:
-        """Best current gate position ('open'/'closed'/...), or None if unknown."""
-        live = self._live
-        if live is not None:
-            return live
-        status = self._status
-        return status.gate_state if status else None
+        return self.coordinator.gate_state(self._key)
 
     @property
     def assumed_state(self) -> bool:
         # Only assume state when the operator reports no position feedback.
         return self._gate_state is None
-
-    @property
-    def is_closed(self) -> bool | None:
-        state = self._gate_state
-        return None if state is None else state == "closed"
-
-    @property
-    def is_opening(self) -> bool:
-        return self._gate_state == "opening"
-
-    @property
-    def is_closing(self) -> bool:
-        return self._gate_state == "closing"
 
     def _start_live_poll(self) -> None:
         """Poll the live IO states for one open/close cycle after a trigger."""

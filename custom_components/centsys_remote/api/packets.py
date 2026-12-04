@@ -159,44 +159,34 @@ def build_open_packets(
 
 
 # ---------------------------------------------------------------------------
-# systp ("Wireless App") command channel
+# systp command channel (garage-door operators)
 #
 # Garage-door operators (e.g. the SDO5 SMART+) reject the userRemoteTrigger
-# "Activation Request" channel above -- the operator logs every such attempt as
-# "WiFi Remote Trigger Fail". They actuate only through the app's systp channel
-# (the operator logs it as "Door trigger through Wireless App"): an INFRATP
-# command frame published to ``<serial>/systp``.
-#
-# INFRATP frame (ProtocolPacketChunkSending.SerializePacketChunk): a 10-byte
-# header then the payload. The logical address and the payload size are stored
-# BIG-ENDIAN (the app's Int32ToByteArray reverses them); getting this wrong
-# (little-endian) is silently rejected as "not authenticated".
-#   [0]    transfer type (2 = data)
-#   [1:5]  command logical address, uint32 BE
-#   [5:9]  payload size,            uint32 BE
-#   [9]    isLastChunk (0 for these single, self-contained commands)
-#   [10:]  payload
+# activation channel above -- the operator logs every such attempt as "WiFi
+# Remote Trigger Fail". They actuate only through command frames published to
+# ``<serial>/systp`` (logged by the operator as "Door trigger through Wireless
+# App"). A frame's header fields are big-endian; a little-endian header is
+# silently rejected as "not authenticated".
 # ---------------------------------------------------------------------------
 
-# Per-operator command logical addresses (SmartProducts.SDO5 BLE map). The same
-# opcodes/addresses are used on the Wi-Fi module as over BLE.
-SYSTP_AUTH_MOBILE_PHONE_A = 134217732  # AuthMobilePhoneA: payload = encrypted phone
-SYSTP_TRIGGER = 134217816  # Trigger: payload = TriggerInd (u16 LE)
-SYSTP_TRIGGER_IND_OPEN = 1  # TRG / full open (toggles open -> stop -> close)
+# Command addresses on the garage operator.
+SYSTP_AUTH_MOBILE_PHONE_A = 134217732  # authenticate; payload = obfuscated number
+SYSTP_TRIGGER = 134217816  # actuate; payload = trigger index (u16 LE)
+SYSTP_TRIGGER_IND_OPEN = 1  # full open (toggles open -> stop -> close)
 
-_INFRATP_TYPE_DATA = 2
+_SYSTP_TYPE_DATA = 2
 
 
 def build_systp_frame(
     logical_address: int, payload: bytes = b"", *, is_last_chunk: bool = False
 ) -> bytes:
-    """Serialize one INFRATP command frame for the ``<serial>/systp`` topic.
+    """Serialize one command frame for the ``<serial>/systp`` topic.
 
-    ``logical_address`` and the payload length are written BIG-ENDIAN; see the
-    module notes above. The payload keeps its own byte order.
+    ``logical_address`` and the payload length are written big-endian (see the
+    notes above); the payload keeps its own byte order.
     """
     return (
-        bytes([_INFRATP_TYPE_DATA])
+        bytes([_SYSTP_TYPE_DATA])
         + struct.pack(">II", logical_address & 0xFFFFFFFF, len(payload))
         + bytes([1 if is_last_chunk else 0])
         + payload
@@ -204,11 +194,7 @@ def build_systp_frame(
 
 
 def encrypt_phone_number(phone: str, mac4: bytes) -> bytes:
-    """Obfuscate the account number for the systp auth payload (AuthMobilePhoneA).
-
-    Matches the app's ``EncryptPhoneNumber``: per UTF-8 byte, XOR with the
-    operator key byte (the first 4 MAC bytes, cycled) then swap the nibbles.
-    """
+    """Obfuscate the account number for the systp auth payload, keyed by the MAC."""
     out = bytearray()
     for i, ch in enumerate(phone.encode()):
         x = ch ^ mac4[i % 4]
@@ -217,7 +203,7 @@ def encrypt_phone_number(phone: str, mac4: bytes) -> bytes:
 
 
 def build_systp_auth(mac4: bytes, phone: str) -> bytes:
-    """AuthMobilePhoneA systp frame: authenticate the session as ``phone``."""
+    """Auth systp frame: authenticate the session as ``phone``."""
     return build_systp_frame(SYSTP_AUTH_MOBILE_PHONE_A, encrypt_phone_number(phone, mac4))
 
 

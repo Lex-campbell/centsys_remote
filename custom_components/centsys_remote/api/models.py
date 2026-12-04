@@ -655,15 +655,6 @@ class OperatorStatus:
         return enums.beam_state(self.opening_beam_status)
 
     @property
-    def is_closed(self) -> bool | None:
-        if self.operator_status is None:
-            return None
-        return self.operator_status == enums.OperatorStatus.CLOSED
-
-    @property
-    def is_opening(self) -> bool:
-        return self.operator_status == enums.OperatorStatus.OPENING
-
-    @property
-    def is_closing(self) -> bool:
-        return self.operator_status == enums.OperatorStatus.CLOSING
+    def gate_state(self) -> str | None:
+        """Gate position label -- the same interface as ``GsmStatus.gate_state``."""
+        return self.operator_status_label
